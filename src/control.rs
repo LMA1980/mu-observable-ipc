@@ -27,6 +27,9 @@ pub const FORY_ID_CANARY_SLO_REQ: u32 = 18;
 pub const FORY_ID_CANARY_SLO_RESP: u32 = 19;
 pub const FORY_ID_WAL_BATCH_ACK: u32 = 20;
 pub const FORY_ID_CONTROL_RPC_ENVELOPE: u32 = 21;
+pub const FORY_ID_QOE_CANARY_THRESHOLDS: u32 = 22;
+pub const FORY_ID_QOE_SLO_REQ: u32 = 23;
+pub const FORY_ID_QOE_SLO_RESP: u32 = 24;
 
 /// Centralized `ActionRunner-controller` job history row persisted in `MuObserve`.
 #[derive(ForyStruct, Serialize, Deserialize, Debug, PartialEq, Clone, Default)]
@@ -253,6 +256,46 @@ pub struct WalBatchAck {
     pub error_message: Option<String>,
 }
 
+/// Optional perceptual QoE thresholds evaluated alongside core canary SLO assertions.
+#[derive(ForyStruct, Serialize, Deserialize, Debug, PartialEq, Clone, Default)]
+pub struct QoeCanaryThresholds {
+    pub min_mos: Option<f64>,
+    pub max_lpips: Option<f64>,
+    pub max_p95_inp_ms: Option<f64>,
+    pub max_stall_ratio: Option<f64>,
+    pub min_sample_count: u32,
+}
+
+impl QoeCanaryThresholds {
+    /// Returns `true` if any perceptual QoE threshold constraint is enabled.
+    #[must_use]
+    pub fn has_any_threshold(&self) -> bool {
+        self.min_mos.is_some()
+            || self.max_lpips.is_some()
+            || self.max_p95_inp_ms.is_some()
+            || self.max_stall_ratio.is_some()
+    }
+}
+
+/// Backward-compatible extended canary SLO request carrying optional perceptual QoE gates.
+#[derive(ForyStruct, Serialize, Deserialize, Debug, PartialEq, Clone, Default)]
+pub struct QoeSloAssertionRequest {
+    pub base: CanarySloAssertionRequest,
+    pub qoe: QoeCanaryThresholds,
+}
+
+/// Extended canary SLO response including observed perceptual QoE metrics and sample counts.
+#[derive(ForyStruct, Serialize, Deserialize, Debug, PartialEq, Clone, Default)]
+pub struct QoeSloAssertionResponse {
+    pub base: CanarySloAssertionResponse,
+    pub sample_count: u32,
+    pub observed_mos: Option<f64>,
+    pub observed_lpips: Option<f64>,
+    pub observed_p95_inp_ms: Option<f64>,
+    pub observed_stall_ratio: Option<f64>,
+    pub qoe_breaches: Vec<String>,
+}
+
 /// Umbrella control-plane RPC envelope multiplexing all `MuObserve` Fory requests and responses.
 #[allow(clippy::large_enum_variant)]
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Default)]
@@ -273,6 +316,8 @@ pub enum ControlRpcEnvelope {
     CanarySloReq(CanarySloAssertionRequest),
     CanarySloResp(CanarySloAssertionResponse),
     WalAck(WalBatchAck),
+    QoeSloReq(QoeSloAssertionRequest),
+    QoeSloResp(QoeSloAssertionResponse),
 }
 
 impl fory::Serializer for ControlRpcEnvelope {
@@ -339,6 +384,14 @@ impl fory::Serializer for ControlRpcEnvelope {
                 <u8 as fory::Serializer>::write_data(&14u8, context)?;
                 <WalBatchAck as fory::Serializer>::write_data(v, context)?;
             }
+            Self::QoeSloReq(v) => {
+                <u8 as fory::Serializer>::write_data(&15u8, context)?;
+                <QoeSloAssertionRequest as fory::Serializer>::write_data(v, context)?;
+            }
+            Self::QoeSloResp(v) => {
+                <u8 as fory::Serializer>::write_data(&16u8, context)?;
+                <QoeSloAssertionResponse as fory::Serializer>::write_data(v, context)?;
+            }
         }
         Ok(())
     }
@@ -389,6 +442,12 @@ impl fory::Serializer for ControlRpcEnvelope {
             14 => Ok(Self::WalAck(<WalBatchAck as fory::Serializer>::read_data(
                 context,
             )?)),
+            15 => Ok(Self::QoeSloReq(
+                <QoeSloAssertionRequest as fory::Serializer>::read_data(context)?,
+            )),
+            16 => Ok(Self::QoeSloResp(
+                <QoeSloAssertionResponse as fory::Serializer>::read_data(context)?,
+            )),
             other => Err(fory::Error::invalid_data(format!(
                 "Invalid ControlRpcEnvelope tag: {other}"
             ))),
@@ -423,6 +482,9 @@ pub fn create_fory_registry() -> Result<Fory, IpcError> {
     fory.register::<CanarySloAssertionRequest>(FORY_ID_CANARY_SLO_REQ)?;
     fory.register::<CanarySloAssertionResponse>(FORY_ID_CANARY_SLO_RESP)?;
     fory.register::<WalBatchAck>(FORY_ID_WAL_BATCH_ACK)?;
+    fory.register::<QoeCanaryThresholds>(FORY_ID_QOE_CANARY_THRESHOLDS)?;
+    fory.register::<QoeSloAssertionRequest>(FORY_ID_QOE_SLO_REQ)?;
+    fory.register::<QoeSloAssertionResponse>(FORY_ID_QOE_SLO_RESP)?;
     fory.register_serializer::<ControlRpcEnvelope>(FORY_ID_CONTROL_RPC_ENVELOPE)?;
     Ok(fory)
 }
@@ -647,5 +709,53 @@ mod tests {
         let env_resp_bytes = encode_control_envelope(&env_resp).expect("encode envelope");
         let env_resp_dec = decode_control_envelope(&env_resp_bytes).expect("decode envelope");
         assert_eq!(env_resp_dec, env_resp);
+
+        let qoe_req = QoeSloAssertionRequest {
+            base: CanarySloAssertionRequest {
+                request_id: "qoe-slo-1".to_string(),
+                service_name: "mu-console".to_string(),
+                candidate_digest: "sha256:fedcba9876543210".to_string(),
+                node_id: "node-a".to_string(),
+                bake_window_secs: 300,
+                max_error_logs: 0,
+                max_p99_latency_ms: 250.0,
+            },
+            qoe: QoeCanaryThresholds {
+                min_mos: Some(4.0),
+                max_lpips: Some(0.15),
+                max_p95_inp_ms: Some(200.0),
+                max_stall_ratio: Some(0.02),
+                min_sample_count: 10,
+            },
+        };
+        let qoe_env = ControlRpcEnvelope::QoeSloReq(qoe_req);
+        let qoe_bytes = encode_control_envelope(&qoe_env).expect("encode qoe env");
+        assert_eq!(
+            decode_control_envelope(&qoe_bytes).expect("decode qoe env"),
+            qoe_env
+        );
+
+        let qoe_resp = QoeSloAssertionResponse {
+            base: CanarySloAssertionResponse {
+                request_id: "qoe-slo-1".to_string(),
+                healthy: false,
+                error_log_count: 0,
+                p99_latency_ms: 110.0,
+                taint_recommended: true,
+                reason: "qoe breach".to_string(),
+            },
+            sample_count: 12,
+            observed_mos: Some(3.4),
+            observed_lpips: Some(0.11),
+            observed_p95_inp_ms: Some(155.0),
+            observed_stall_ratio: Some(0.005),
+            qoe_breaches: vec!["observed_mos (3.400 < 4.000)".to_string()],
+        };
+        let qoe_resp_env = ControlRpcEnvelope::QoeSloResp(qoe_resp);
+        let qoe_resp_bytes = encode_control_envelope(&qoe_resp_env).expect("encode qoe resp");
+        assert_eq!(
+            decode_control_envelope(&qoe_resp_bytes).expect("decode qoe resp"),
+            qoe_resp_env
+        );
     }
 }

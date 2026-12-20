@@ -29,6 +29,14 @@ pub const MSG_TYPE_ARROW_OTEL_METRICS: u16 = 0x0012;
 pub const MSG_TYPE_ARROW_TEST_RUNS: u16 = 0x0013;
 /// Apache Arrow IPC stream containing `BenchmarkRunEntry` records.
 pub const MSG_TYPE_ARROW_BENCH_RUNS: u16 = 0x0014;
+/// Apache Arrow IPC stream containing privacy-scrubbed `UxQoeEventEntry` records.
+pub const MSG_TYPE_ARROW_UX_QOE: u16 = 0x0015;
+/// Apache Arrow IPC stream containing `LogbertAnomalyEvent` records.
+pub const MSG_TYPE_ARROW_LOGBERT_ANOMALIES: u16 = 0x0016;
+/// Apache Arrow IPC stream containing `CadDfmVerificationEntry` span records.
+pub const MSG_TYPE_ARROW_CAD_DFM: u16 = 0x0017;
+/// Apache Arrow IPC stream containing `MediaProvenanceAuditEntry` span records.
+pub const MSG_TYPE_ARROW_MEDIA_PROVENANCE: u16 = 0x0018;
 
 // Frame Flags
 /// Indicates the frame payload is Zstd-compressed.
@@ -207,6 +215,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(miri, ignore)]
     async fn test_async_read_write_frame_roundtrip() {
         let payload = b"mu-observable-ipc telemetry frame payload".to_vec();
         let header = IpcHeader::new(
@@ -227,6 +236,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(miri, ignore)]
     async fn test_write_frame_rejects_length_mismatch() {
         let header = IpcHeader::new(MSG_TYPE_FORY_CONTROL, 10, 0, 1);
         let (mut client, _server) = tokio::io::duplex(256);
