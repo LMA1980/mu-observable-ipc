@@ -24,11 +24,170 @@ impl DeterministicSecretRedactor {
 impl SecretRedactor for DeterministicSecretRedactor {
     fn redact(&self, input: &str) -> String {
         let after_pem = redact_pem_blocks(input);
-        let after_bearer = redact_bearer_tokens(&after_pem);
+        let after_url = redact_url_query_params(&after_pem);
+        let after_bearer = redact_bearer_tokens(&after_url);
         let after_prefixes = redact_known_token_prefixes(&after_bearer);
         let after_aws = redact_aws_keys(&after_prefixes);
         redact_key_value_pairs(&after_aws)
     }
+}
+
+/// Canonical placeholder replacing stripped URL query strings and fragments.
+pub const REDACTED_QUERY_PLACEHOLDER: &str = "[REDACTED:QUERY]";
+
+/// Redacts query parameters (`?...`) and fragments (`#...`) from HTTP(S)/WS(S) URLs and
+/// root-relative paths (`/path?secret=...#frag`) to prevent URL token and free-form query leakage.
+#[must_use]
+pub fn redact_url_query_params(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+
+    while i < len {
+        let is_scheme = input[i..].starts_with("https://")
+            || input[i..].starts_with("http://")
+            || input[i..].starts_with("wss://")
+            || input[i..].starts_with("ws://");
+        let is_rel_path = bytes[i] == b'/'
+            && (i == 0
+                || bytes[i - 1].is_ascii_whitespace()
+                || matches!(bytes[i - 1], b'"' | b'\'' | b'=' | b'(' | b'['));
+
+        if is_scheme || is_rel_path {
+            let mut cursor = i;
+            if is_scheme {
+                if let Some(scheme_end) = input[i..].find("://") {
+                    cursor += scheme_end + 3;
+                }
+            }
+            let mut found_delim = None;
+            while cursor < len {
+                let b = bytes[cursor];
+                if b == b'?' || b == b'#' {
+                    found_delim = Some(cursor);
+                    break;
+                }
+                if b.is_ascii_whitespace()
+                    || matches!(b, b'"' | b'\'' | b',' | b';' | b')' | b'}' | b']' | b'>')
+                {
+                    break;
+                }
+                cursor += 1;
+            }
+            if let Some(delim_idx) = found_delim {
+                // Only redact relative paths that actually carry a query key/value or non-empty fragment,
+                // or any full URL with a query/fragment delimiter.
+                let mut end = delim_idx + 1;
+                while end < len {
+                    let b = bytes[end];
+                    if b.is_ascii_whitespace()
+                        || matches!(b, b'"' | b'\'' | b',' | b';' | b')' | b'}' | b']' | b'>')
+                    {
+                        break;
+                    }
+                    end += 1;
+                }
+                let has_tail = end > delim_idx + 1;
+                if is_scheme || has_tail {
+                    out.push_str(&input[i..delim_idx]);
+                    out.push(bytes[delim_idx] as char);
+                    out.push_str(REDACTED_QUERY_PLACEHOLDER);
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+/// Normalizes a raw URL or path into a bounded, low-cardinality route template.
+///
+/// Strips any scheme/host prefix, query string (`?...`), and fragment (`#...`), then replaces
+/// numeric IDs, UUIDs, and high-entropy token/hex path segments with `:id`.
+#[must_use]
+pub fn sanitize_route_template(raw: &str, max_len: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || max_len == 0 {
+        return "/".to_string();
+    }
+    let without_scheme = if let Some(idx) = trimmed.find("://") {
+        let rest = &trimmed[idx + 3..];
+        rest.find('/').map_or("/", |slash| &rest[slash..])
+    } else {
+        trimmed
+    };
+    let path_only = without_scheme
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("/")
+        .trim();
+    if path_only.is_empty() {
+        return "/".to_string();
+    }
+
+    let mut normalized = String::new();
+    for seg in path_only.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        normalized.push('/');
+        if is_dynamic_route_segment(seg) {
+            normalized.push_str(":id");
+        } else {
+            normalized.push_str(seg);
+        }
+    }
+    if normalized.is_empty() {
+        normalized.push('/');
+    }
+    if normalized.len() > max_len {
+        let mut cut = max_len;
+        while cut > 0 && !normalized.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        normalized.truncate(cut);
+        if normalized.is_empty() {
+            return "/".to_string();
+        }
+    }
+    normalized
+}
+
+fn is_dynamic_route_segment(seg: &str) -> bool {
+    if seg.starts_with(':') {
+        return false;
+    }
+    if seg.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    // UUID v4-like format (8-4-4-4-12 hex with dashes)
+    if seg.len() == 36
+        && seg.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+    {
+        return true;
+    }
+    // Long hex digests or high-entropy base64url tokens
+    if seg.len() >= 16 && seg.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    if seg.len() >= 24
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && seg.bytes().any(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    false
 }
 
 fn redact_pem_blocks(input: &str) -> String {
@@ -271,6 +430,31 @@ mod tests {
         assert_eq!(
             scrubbed,
             "db password=[REDACTED:MUOBSERVE] api_key=\"[REDACTED:MUOBSERVE]\" [REDACTED:MUOBSERVE] done"
+        );
+    }
+
+    #[test]
+    fn test_redact_url_query_params_and_route_template() {
+        let redactor = DeterministicSecretRedactor::new();
+        let raw = "fetch https://example.org/api/session?token=abc123&code=xyz#frag failed; rel=/jobs/42?sig=deadbeef";
+        let scrubbed = redactor.redact(raw);
+        assert!(!scrubbed.contains("abc123"));
+        assert!(!scrubbed.contains("xyz"));
+        assert!(!scrubbed.contains("frag"));
+        assert!(!scrubbed.contains("deadbeef"));
+        assert!(scrubbed.contains("https://example.org/api/session?[REDACTED:QUERY]"));
+        assert!(scrubbed.contains("/jobs/42?[REDACTED:QUERY]"));
+
+        assert_eq!(
+            sanitize_route_template(
+                "https://example.org/jobs/12345/runs/550e8400-e29b-41d4-a716-446655440000?secret=1",
+                128
+            ),
+            "/jobs/:id/runs/:id"
+        );
+        assert_eq!(
+            sanitize_route_template("/artifacts/0123456789abcdef0123456789abcdef/diff#top", 128),
+            "/artifacts/:id/diff"
         );
     }
 }

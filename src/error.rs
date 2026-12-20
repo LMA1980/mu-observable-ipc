@@ -39,4 +39,10 @@ pub enum IpcError {
 
     #[error("Unknown control payload type ID: {0}")]
     UnknownControlTypeId(u32),
+
+    #[error("UX/QoE payload validation failed: {0}")]
+    InvalidUxQoePayload(String),
+
+    #[error("Telemetry batch size {actual} exceeds maximum allowed {max}")]
+    BatchTooLarge { max: usize, actual: usize },
 }
